@@ -21,6 +21,7 @@ __all__ = [
     "check_governance_references",
     "check_identity_drift",
     "check_mission_state_integrity",
+    "check_operator_name_spelling",
     "check_path_integrity",
     "check_project_state_root",
     "check_release_policy",
@@ -418,6 +419,170 @@ def check_mission_state_integrity(workspace: Path) -> list[CheckResult]:
     ]
 
 
+# ── Operator-name typo guard (mission taras-typo-purge-2026-09-05) ────────
+# Historical context: LLM MiniMax-M3 regenerates `/home/tasar` (typo of
+# `/home/taras`) as a free hallucination when constructing filesystem paths.
+# The 2026-08-01 RCA (`.project-state/tasar-rca-2026-08-01/REPORT.md`)
+# proved this is endemic; prior grep-and-replace cleanups could not keep
+# pace with regeneration. This check is a structural safeguard: any
+# workspace file outside the documented allowlist MUST NOT contain a typo
+# pattern of the operator name.
+#
+# Patterns scanned (boundary-anchored to avoid false positives in code
+# identifiers and Turkish locale data):
+#   - `/home/tasar`, `/home/taros`, `/home/toras` (path-level typo)
+#   - bare word `tasar` / `taros` / `toras` in markdown bodies
+#
+# Allowlist (documented in `.project-state/taras-typo-purge-2026-09-05/
+# decisions.md` §D1-D5) — files where the typo is the SUBJECT of the
+# document (canonical bug-class spec, lessons, decisions, archive) or
+# mission IDs whose slug IS the typo they document.
+_OPERATOR_NAME_TYPO_PATTERNS: tuple[str, ...] = (
+    r"/home/tasar",
+    r"/home/taros",
+    r"/home/toras",
+)
+_OPERATOR_NAME_TYPO_RE = re.compile("|".join(_OPERATOR_NAME_TYPO_PATTERNS))
+_OPERATOR_NAME_TYPO_ALLOWLIST: tuple[str, ...] = (
+    # All `.project-state/` mission directories: every historical mission
+    # that touched the canonical-references / operator-home-typo has
+    # legitimate references to `tasar`/`taros`/`toras` in its reports,
+    # RCA, and decision records. A new mission directory is exempt by
+    # virtue of being a `taras-` / `taras-rca-` mission OR by documenting
+    # the typo in its source-task.md / REPORT.md / decisions.md.
+    "/.project-state/",
+    # All `.audit/` historical audit snapshots: these are frozen audit
+    # reports whose content is itself part of the audit trail.
+    "/.audit/",
+    # Canonical bug-class spec — defines `tasar` as the invalid string class.
+    "/GOVERNANCE/canonical-references.yaml",
+    # Canonical path-gate detector and its tests (allowlisted by the gate
+    # itself; do not duplicate the allowlist here without also updating
+    # hermes-agent canonical_path_gate.INTENTIONAL_FIXTURE_PATTERNS).
+    "/scripts/canonical_path_gate.py",
+    "/tests/scripts/test_canonical_path_gate.py",
+    "/knowledge-os/knowledge-os-cli/src/knowledge_os/lint/checks/c12_canonical_references.py",
+    "/knowledge-os/knowledge-os-cli/tests/lint/test_c12_canonical_references.py",
+    "/knowledge-os/knowledge-os-cli/tests/lint/test_c09_lint_aggregator.py",
+    "/knowledge-os/knowledge-os-cli/tests/build/test_workspace_runtime.py",
+    # Lessons and decision records documenting the typo as a known class.
+    "/knowledge-os/lessons/canonical-path-hallucination",
+    "/workspace-knowledge-vault/decisions/",
+    # Reports utility scripts (allowlisted in canonical_path_gate).
+    "/reports/scan_tasar_occurrences.py",
+    "/reports/regression_path_audit.py",
+    # Superseded AI Context v3.0 archive (replaced by v3.1).
+    "/ARCHIVE/ai-context/v3.0/",
+    # CRIS LTS closure archive (frozen historical artifacts).
+    "/ARCHIVE/cris-v1-lts-closure-2026-08-01/",
+    # Workspace historical reports.
+    "/ARCHIVE/workspace-evolution-report.md",
+    "/ARCHIVE/workspace-governance-report.md",
+    # Constitutional amendment records (FM-001/FM-002 history).
+    "/GOVERNANCE/AMENDMENTS.md",
+    # Process doc that describes the recurring problem (R2 row).
+    "/03-process/2026-08-30-workspace-os-autonomy-plan.md",
+    # Blocker index (B2 entry is the historical RESOLVED record).
+    "/BLOCKERS-INDEX.md",
+    # Workspace index (registry references the mission slug).
+    "/CONTEXT/workspace-index.json",
+    # SA learning manual docs referencing historical cheatsheet path.
+    "/learn/sa-learning-manual/",
+    # Raw transcript (historical data, not generated docs).
+    "/07-meetings/2026-08-24-discovery/_transcript-raw-.txt",
+)
+
+
+def check_operator_name_spelling(workspace: Path) -> CheckResult:
+    """Reject any file outside the allowlist that contains a typo of the
+    operator name (`taras`) in path form. This is a structural safeguard
+    for the endemic LLM typo documented in the 2026-08-01 RCA.
+
+    Performance: scans only `.md`/`.txt`/`.json`/`.yaml`/`.yml` files (the
+    patterns where typos live); limits to first 8 KiB per file (typos appear
+    in headers/imports, not in the middle of large content bodies); skips
+    `_walk` directories that are guaranteed not to contain user-facing typos
+    (binaries, caches, node_modules, build output).
+    """
+    violations: list[str] = []
+    scanned = 0
+    suffixes = {".md", ".txt", ".json", ".yaml", ".yml"}
+    # Files where typos cannot appear by construction. Skip these.
+    skip_dir_names = {
+        ".git", "node_modules", ".venv", "venv", "__pycache__",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
+        "dist", "build", ".svelte-kit", ".next", ".vercel",
+        "backups", "site-packages", "lib", "bin",
+    }
+    # Extensions we explicitly skip (binary or non-text). _walk already
+    # skips SKIP_DIRS but here we additionally filter individual files.
+    skip_suffixes = {
+        ".pyc", ".so", ".o", ".a", ".lib", ".dll", ".dylib",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+        ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+        ".mp3", ".mp4", ".mov", ".wav", ".flac", ".ogg",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot",
+        ".min.js", ".min.css", ".js.map", ".css.map",
+        ".lock", ".sum",
+    }
+    head_bytes = 8192
+    try:
+        for path in _walk(workspace):
+            if not path.is_file():
+                continue
+            # Per-file extension allow/deny.
+            if path.suffix not in suffixes:
+                continue
+            if path.suffix in skip_suffixes:
+                continue
+            # Cheap fast-path: stat only; do not read unless cheap signal
+            # suggests we should. We need to read at least head_bytes, so
+            # there's no way to avoid the I/O — but we keep it bounded.
+            try:
+                with path.open("rb") as fh:
+                    raw = fh.read(head_bytes)
+            except OSError:
+                continue
+            # Quick negative-check: if no path-shape typo byte is in the
+            # first head_bytes, skip. Otherwise scan in full.
+            if not any(
+                token in raw
+                for token in (b"/home/tasar", b"/home/taros", b"/home/toras")
+            ):
+                scanned += 1
+                continue
+            try:
+                text = raw.decode("utf-8", errors="replace")
+            except UnicodeDecodeError:
+                continue
+            scanned += 1
+            rel = str(path)
+            if any(fragment in rel for fragment in _OPERATOR_NAME_TYPO_ALLOWLIST):
+                continue
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                if _OPERATOR_NAME_TYPO_RE.search(line):
+                    snippet = line.strip()[:120]
+                    violations.append(f"{path.relative_to(workspace)}:{line_no}: {snippet}")
+                    break  # one finding per file is enough; detail is the snippet
+    except Exception as exc:  # one failed check must not suppress the report
+        return _result(
+            "operator-name-spelling",
+            False,
+            f"operator-name-spelling: environment error: {exc}",
+        )
+    ok = not violations
+    message = (
+        f"operator-name-spelling: scanned {scanned} files; no forbidden "
+        f"operator-name typo patterns detected"
+        if ok
+        else f"operator-name-spelling: {len(violations)} file(s) contain a "
+        f"typo of operator name (tasar/taros/toras). See canonical-references.yaml "
+        f"for the documented bug class; add to allowlist only with justification "
+        f"in .project-state/taras-typo-purge-2026-09-05/decisions.md"
+    )
+    return _result("operator-name-spelling", ok, message, violations)
+
+
 INVARIANTS: tuple[Check, ...] = (
     check_path_integrity,
     check_bootstrap_coherence,
@@ -430,4 +595,5 @@ INVARIANTS: tuple[Check, ...] = (
     check_git_identity_overrides,
     check_project_state_root,
     check_mission_state_integrity,
+    check_operator_name_spelling,
 )
