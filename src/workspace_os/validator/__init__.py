@@ -5,11 +5,37 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .invariants import INVARIANTS, CheckResult
+from .invariants import INVARIANTS, CheckResult, set_product_boundaries
 from .report import format_report
 from .timeout import DEFAULT_CHECK_TIMEOUT, run_with_timeout
 
 __all__ = ["run_validation", "emit_r14_preserve_markers"]
+
+
+def _load_product_boundaries(workspace: Path) -> None:
+    """Resolve the active product_boundaries list for this run.
+
+    Order: explicit env override (WORKSPACE_OS_PRODUCT_BOUNDARIES, comma-separated)
+    → workspace-os policy.yaml → empty (no boundaries, legacy behaviour).
+    The env override exists for tests and for runtime operators that want to
+    add/remove a product without editing policy.yaml.
+    """
+    env_value = os.environ.get("WORKSPACE_OS_PRODUCT_BOUNDARIES", "").strip()
+    if env_value:
+        set_product_boundaries([s.strip() for s in env_value.split(",") if s.strip()])
+        return
+    try:
+        from workspace_os.policy import load_policy
+        from workspace_os.validate import DEFAULT_POLICY_RESOURCE
+
+        policy = load_policy(DEFAULT_POLICY_RESOURCE)
+    except Exception:
+        # policy.yaml is the contract; if it is malformed we let the
+        # validator surface the error in its own check rather than
+        # silently fall through to "no boundaries".
+        set_product_boundaries([])
+        return
+    set_product_boundaries(policy.product_boundaries)
 
 
 def emit_r14_preserve_markers(workspace: Path, raw_output: str) -> str:
@@ -84,6 +110,8 @@ def run_validation(
         message = f"environment: workspace root does not exist: {workspace}"
         result = CheckResult("environment", "FAIL", message)
         return [result], format_report([result]), 2
+    # Populate product boundaries from policy before any check runs.
+    _load_product_boundaries(workspace)
     results: list[CheckResult] = []
     for check in INVARIANTS:
         try:

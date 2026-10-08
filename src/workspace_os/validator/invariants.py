@@ -43,6 +43,50 @@ class CheckResult:
 
 Check = Callable[[Path], CheckResult | list[CheckResult]]
 DISPLAY_MARKERS = ("(symlink)", "(this file)", "(legacy)", "(renamed", "(moved", "->", "  (")
+# Workspace-root directories that are standalone products (own runtime, own
+# .project-state). The validator skips these in project-state-root,
+# mission-state-integrity, path-integrity, and operator-name-spelling.
+# Populated by `set_product_boundaries()` before each run_validation; defaults
+# to empty so legacy callers (and tests that don't care) see no change.
+_PRODUCT_BOUNDARIES: set[str] = set()
+
+
+def set_product_boundaries(names: Iterable[str]) -> None:
+    """Set the list of workspace-root directory names that are standalone
+    products and out of scope for wsos invariants.
+
+    Called once at the start of `run_validation` from `workspace_os.policy`
+    so the value is derived from a single source of truth
+    (`policy.yaml -> product_boundaries`). Tests can call this directly.
+    """
+    global _PRODUCT_BOUNDARIES
+    _PRODUCT_BOUNDARIES = {str(n) for n in names}
+
+
+def is_in_product_boundary(path: Path, workspace: Path) -> bool:
+    """True if `path` lives inside a workspace-root directory listed in
+    `product_boundaries` (relative to `workspace`). Returns False for paths
+    that *are* the boundary itself, e.g. `workspace/founderos-core` is
+    considered the boundary, not "inside" it; we skip the boundary and
+    everything below it.
+    """
+    if not _PRODUCT_BOUNDARIES:
+        return False
+    try:
+        rel = path.resolve().relative_to(workspace.resolve())
+    except (ValueError, OSError):
+        return False
+    parts = rel.parts
+    return bool(parts) and parts[0] in _PRODUCT_BOUNDARIES
+
+
+# Operator-home prefix. Hardcoded historically; centralised so that an
+# operator working under a different home (e.g. /home/me, /Users/me) does
+# not have to fork the validator. Override with WORKSPACE_OS_OPERATOR_HOME
+# env var; defaults to /home/taras (the canonical host documented in
+# GOVERNANCE/canonical-references.yaml).
+_OPERATOR_HOME = os.environ.get("WORKSPACE_OS_OPERATOR_HOME", "/home/taras")
+_OPERATOR_HOME_PREFIX = _OPERATOR_HOME.rstrip("/") + "/"
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -110,9 +154,16 @@ def check_path_integrity(workspace: Path) -> CheckResult:
         elif isinstance(value, list):
             for item in value:
                 collect(item)
-        elif isinstance(value, str) and value.startswith("/home/taras/"):
-            if not any(marker in value for marker in DISPLAY_MARKERS) and not Path(value).exists():
-                missing.append(value)
+        elif isinstance(value, str) and value.startswith(_OPERATOR_HOME_PREFIX):
+            # Skip strings that point inside a declared product boundary
+            # (e.g. /home/taras/projects/founderos-core/...): the boundary
+            # owns its own filesystem, wsos path-integrity does not apply.
+            if not _is_string_under_product_boundary(value, workspace):
+                if (
+                    not any(marker in value for marker in DISPLAY_MARKERS)
+                    and not Path(value).exists()
+                ):
+                    missing.append(value)
 
     collect(data)
     if missing:
@@ -123,6 +174,20 @@ def check_path_integrity(workspace: Path) -> CheckResult:
             (f"MISSING: {p}" for p in missing),
         )
     return _result("path-integrity", True, "workspace-index.json: all load-bearing paths exist")
+
+
+def _is_string_under_product_boundary(value: str, workspace: Path) -> bool:
+    """String-form check for path-integrity: a literal like
+    `/home/taras/projects/founderos-core/foo` is "under" the boundary iff
+    `founderos-core` is declared in product_boundaries."""
+    if not _PRODUCT_BOUNDARIES:
+        return False
+    try:
+        rel = Path(value).resolve().relative_to(workspace.resolve())
+    except (ValueError, OSError):
+        return False
+    parts = rel.parts
+    return bool(parts) and parts[0] in _PRODUCT_BOUNDARIES
 
 
 def check_bootstrap_coherence(workspace: Path) -> list[CheckResult]:
@@ -254,7 +319,9 @@ def check_governance_references(workspace: Path) -> CheckResult:
                 continue
             if fenced or line.startswith("    "):
                 continue
-            for match in re.finditer(r"`(/home/taras/projects/[^`]+)`", line):
+            for match in re.finditer(
+                r"`(" + re.escape(_OPERATOR_HOME_PREFIX) + r"projects/[^`]+)`", line
+            ):
                 value = match.group(1).rstrip(".,;:")
                 if (
                     value in checked
@@ -353,6 +420,11 @@ def check_project_state_root(workspace: Path) -> CheckResult:
     stray = []
     for path in _walk(workspace):
         if not path.is_dir():
+            continue
+        # Skip standalone product boundaries (e.g. founderos-core) and
+        # everything below them — they have their own .project-state by
+        # design, not a stray to be flagged.
+        if is_in_product_boundary(path, workspace):
             continue
         try:
             resolved = path.resolve()
@@ -507,28 +579,57 @@ def check_operator_name_spelling(workspace: Path) -> CheckResult:
     violations: list[str] = []
     scanned = 0
     suffixes = {".md", ".txt", ".json", ".yaml", ".yml"}
-    # Files where typos cannot appear by construction. Skip these.
-    skip_dir_names = {
-        ".git", "node_modules", ".venv", "venv", "__pycache__",
-        ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
-        "dist", "build", ".svelte-kit", ".next", ".vercel",
-        "backups", "site-packages", "lib", "bin",
-    }
-    # Extensions we explicitly skip (binary or non-text). _walk already
-    # skips SKIP_DIRS but here we additionally filter individual files.
+    # `_walk` already filters by SKIP_DIRS at the directory level; we
+    # additionally reject individual files by suffix here.
     skip_suffixes = {
-        ".pyc", ".so", ".o", ".a", ".lib", ".dll", ".dylib",
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
-        ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
-        ".mp3", ".mp4", ".mov", ".wav", ".flac", ".ogg",
-        ".woff", ".woff2", ".ttf", ".otf", ".eot",
-        ".min.js", ".min.css", ".js.map", ".css.map",
-        ".lock", ".sum",
+        ".pyc",
+        ".so",
+        ".o",
+        ".a",
+        ".lib",
+        ".dll",
+        ".dylib",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".mp3",
+        ".mp4",
+        ".mov",
+        ".wav",
+        ".flac",
+        ".ogg",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+        ".min.js",
+        ".min.css",
+        ".js.map",
+        ".css.map",
+        ".lock",
+        ".sum",
     }
     head_bytes = 8192
     try:
         for path in _walk(workspace):
             if not path.is_file():
+                continue
+            # Skip standalone product boundaries (e.g. founderos-core):
+            # they own their own filesystem and the wsos typo guard
+            # doesn't apply to their content.
+            if is_in_product_boundary(path, workspace):
                 continue
             # Per-file extension allow/deny.
             if path.suffix not in suffixes:
@@ -545,10 +646,7 @@ def check_operator_name_spelling(workspace: Path) -> CheckResult:
                 continue
             # Quick negative-check: if no path-shape typo byte is in the
             # first head_bytes, skip. Otherwise scan in full.
-            if not any(
-                token in raw
-                for token in (b"/home/tasar", b"/home/taros", b"/home/toras")
-            ):
+            if not any(token in raw for token in (b"/home/tasar", b"/home/taros", b"/home/toras")):
                 scanned += 1
                 continue
             try:

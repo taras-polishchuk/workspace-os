@@ -38,6 +38,7 @@ class Policy:
     baseline_pass_count: int
     baseline_fail_count: int
     mandatory_drift: tuple[str, ...] = ()  # R14 PRESERVE rule
+    product_boundaries: tuple[str, ...] = ()  # standalone product roots; wsos rules don't apply
     source_bytes: bytes = b""
 
 
@@ -60,6 +61,7 @@ def load_policy(path: Path | str | Traversable) -> Policy:
         known_drift=tuple(data.get("known_drift") or ()),
         forbidden_drift=tuple(data.get("forbidden_drift") or ()),
         mandatory_drift=tuple(data.get("mandatory_drift") or ()),
+        product_boundaries=tuple(data.get("product_boundaries") or ()),
         baseline_pass_count=baseline.get("pass_count") or 0,
         baseline_fail_count=baseline.get("fail_count") or 0,
         source_bytes=raw,
@@ -97,6 +99,7 @@ def validate_policy(policy: Policy) -> list[str]:
         ("known_drift", policy.known_drift),
         ("forbidden_drift", policy.forbidden_drift),
         ("mandatory_drift", policy.mandatory_drift),
+        ("product_boundaries", policy.product_boundaries),
     ):
         if not all(isinstance(item, str) and item.strip() for item in items):
             errors.append(f"{name} entries must be non-empty strings")

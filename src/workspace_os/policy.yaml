@@ -4,6 +4,13 @@
 # marker is informational for the pre-v2 mission corpus; new missions are still
 # created with all 8 files and the structural validator requires source-task.md
 # plus progress.md. Security and audit-integrity drift remains unwaivable.
+#
+# product_boundaries: directories under the workspace root that are standalone
+# products (own runtime, own .project-state, own contract). Workspace OS rules
+# do not apply inside them; the validator skips them in
+# project-state-root, mission-state-integrity, path-integrity, and
+# operator-name-spelling. Declared here (not hardcoded) so adding or removing
+# a product is a one-line policy change.
 schema_version: 1
 invariants:
   min_pass_count: 17
@@ -17,6 +24,8 @@ forbidden_drift:
 mandatory_drift:  # R14 PRESERVE: never waivable, even with --accept-drift
   - missing_security_audit_log
   - missing_audit_json_key
+product_boundaries:
+  - founderos-core  # standalone SaaS product; its own .project-state is correct
 baseline:
   pass_count: 17
   fail_count: 0
