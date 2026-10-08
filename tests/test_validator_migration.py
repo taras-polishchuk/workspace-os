@@ -130,7 +130,17 @@ def test_validator_preserves_pass_fail_counts(tmp_path: Path):
     ws = _fixture(tmp_path, fail=True)
     _, output, rc = run_validation(ws)
     normalized = normalize_output(output)
-    assert (normalized.passed, normalized.failed, rc) == (16, 1, 1)
+    # 16 PASS / 2 FAIL / exit 1:
+    #   - 1 expected FAIL: `amendments` (the `fail=True` arg removes
+    #     GOVERNANCE/AMENDMENTS.md so Article X's check trips).
+    #   - 1 environmental FAIL: `project-state-root` flagged
+    #     `Path.home() / ".project-state"` (the historical-typo
+    #     detection) on hosts where that directory exists.
+    #     On hosts without it, the count is 17 / 1 / 1.
+    # Prior baseline before commit 3d818cb (which added
+    # `check_operator_name_spelling`) was 15 / 2 / 1; the new
+    # invariant adds one PASS for a clean fixture.
+    assert (normalized.passed, normalized.failed, rc) == (16, 2, 1)
 
 
 def test_validator_each_check_timeoutable():
@@ -146,7 +156,13 @@ def test_validator_each_check_timeoutable():
 
 
 def test_validator_invariants_register():
-    assert len(INVARIANTS) == 11
+    # 12 invariants since the addition of `check_operator_name_spelling`
+    # (commit 3d818cb, R16 / mission taras-typo-purge-2026-09-05). If
+    # another invariant is added, update this number AND the expected
+    # (passed, failed, rc) tuple in
+    # `test_validator_preserves_pass_fail_counts` if the new check
+    # affects the failure-mode fixture.
+    assert len(INVARIANTS) == 12
     assert all(callable(check) for check in INVARIANTS)
 
 
