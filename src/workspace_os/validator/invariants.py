@@ -560,8 +560,8 @@ _OPERATOR_NAME_TYPO_ALLOWLIST: tuple[str, ...] = (
     "/CONTEXT/workspace-index.json",
     # SA learning manual docs referencing historical cheatsheet path.
     "/learn/sa-learning-manual/",
-    # Raw transcript (historical data, not generated docs).
-    "/07-meetings/2026-08-24-discovery/_transcript-raw-.txt",
+    # Raw meeting transcript (historical data, not generated docs).
+    "/07-meetings/2026-08-24-discovery/_transcript-raw-",
 )
 
 
